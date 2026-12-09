@@ -111,23 +111,23 @@ model Cycle {
 }
 
 model Expense {
-  id               String             @id @default(cuid())
-  description      String
-  amountCents      Int
-  date             DateTime           @db.Date
-  createdAt        DateTime           @default(now())
-  updatedAt        DateTime           @updatedAt
-  cycleId          String
-  paidById         String
-  categoryId       String
-  recurringId      String?
-  userId           String
-  cycle            Cycle              @relation(fields: [cycleId], references: [id], onDelete: Restrict)
-  paidBy           Professional       @relation(fields: [paidById], references: [id], onDelete: Restrict)
-  category         Category           @relation(fields: [categoryId], references: [id], onDelete: Restrict)
-  recurring        RecurringExpense?  @relation(fields: [recurringId], references: [id], onDelete: SetNull)
-  User             User               @relation(fields: [userId], references: [clerkId], onDelete: Cascade)
-  ExpenseExclusion ExpenseExclusion[]
+  id          String             @id @default(cuid())
+  description String
+  amountCents Int
+  date        DateTime           @db.Date
+  createdAt   DateTime           @default(now())
+  updatedAt   DateTime           @updatedAt
+  cycleId     String
+  paidById    String
+  categoryId  String
+  recurringId String?
+  userId      String
+  cycle       Cycle              @relation(fields: [cycleId], references: [id], onDelete: Restrict)
+  paidBy      Professional       @relation(fields: [paidById], references: [id], onDelete: Restrict)
+  category    Category           @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  recurring   RecurringExpense?  @relation(fields: [recurringId], references: [id], onDelete: SetNull)
+  User        User               @relation(fields: [userId], references: [clerkId], onDelete: Cascade)
+  exclusions  ExpenseExclusion[]
 
   @@unique([recurringId, cycleId])
   @@index([userId, cycleId])
@@ -137,21 +137,21 @@ model Expense {
 }
 
 model RecurringExpense {
-  id                 String               @id @default(cuid())
-  description        String
-  amountCents        Int
-  dayOfMonth         Int
-  active             Boolean              @default(true)
-  createdAt          DateTime             @default(now())
-  updatedAt          DateTime             @updatedAt
-  userId             String
-  defaultPaidById    String?
-  categoryId         String
-  category           Category             @relation(fields: [categoryId], references: [id], onDelete: Restrict)
-  defaultPaidBy      Professional?        @relation(fields: [defaultPaidById], references: [id], onDelete: SetNull)
-  User               User                 @relation(fields: [userId], references: [clerkId], onDelete: Cascade)
-  expenses           Expense[]
-  RecurringExclusion RecurringExclusion[]
+  id              String               @id @default(cuid())
+  description     String
+  amountCents     Int
+  dayOfMonth      Int
+  active          Boolean              @default(true)
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+  userId          String
+  defaultPaidById String?
+  categoryId      String
+  category        Category             @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  defaultPaidBy   Professional?        @relation(fields: [defaultPaidById], references: [id], onDelete: SetNull)
+  User            User                 @relation(fields: [userId], references: [clerkId], onDelete: Cascade)
+  expenses        Expense[]
+  exclusions      RecurringExclusion[]
 
   @@index([userId, active])
   @@map("recurring_expenses")
@@ -196,6 +196,7 @@ model ExpenseExclusion {
 
   @@unique([expenseId, professionalId])
   @@index([professionalId])
+  @@map("expense_exclusions")
 }
 
 model RecurringExclusion {
@@ -207,4 +208,5 @@ model RecurringExclusion {
 
   @@unique([recurringId, professionalId])
   @@index([professionalId])
+  @@map("recurring_exclusions")
 }
