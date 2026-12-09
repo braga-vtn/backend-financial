@@ -20,6 +20,13 @@ const dateOnly = Joi.string()
 const amountCents = Joi.number().integer().min(1).max(MAX_AMOUNT_CENTS);
 const costType = Joi.string().valid('FIXED', 'VARIABLE');
 
+// ids de quem NÃO entra no rateio. Ausente = não altera; [] = remove todas as exclusões.
+const excludedIds = Joi.array()
+  .items(Joi.string().trim())
+  .unique()
+  .max(100)
+  .messages({ 'array.unique': 'Há profissionais repetidos na lista de quem não entra no rateio.' });
+
 // ───────── ciclos ─────────
 const getClosedCycles = {
   query: Joi.object().keys({
@@ -47,6 +54,7 @@ const expenseBody = Joi.object().keys({
   date: dateOnly.required(),
   paidById: Joi.string().required(),
   categoryId: Joi.string().required(),
+  excludedIds,
   // aceito e ignorado: o ciclo é sempre definido pela data do gasto
   cycleId: Joi.string().allow('', null),
 });
@@ -105,6 +113,7 @@ const createRecurring = {
     dayOfMonth: Joi.number().integer().min(1).max(31).required(),
     categoryId: Joi.string().required(),
     defaultPaidById: Joi.string().allow(null, ''),
+    excludedIds,
   }),
 };
 
@@ -119,6 +128,7 @@ const updateRecurring = {
       dayOfMonth: Joi.number().integer().min(1).max(31),
       categoryId: Joi.string(),
       defaultPaidById: Joi.string().allow(null, ''),
+      excludedIds,
       active: Joi.boolean(),
     })
     .min(1),

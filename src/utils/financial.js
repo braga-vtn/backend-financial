@@ -47,10 +47,21 @@ const sumExpenses = (expenses) =>
     { totalCents: 0, fixedCents: 0, variableCents: 0, expensesCount: expenses.length }
   );
 
+// ids de quem NÃO entra no rateio do gasto (expense.exclusions = [{ professionalId }])
+const getExcludedIds = (expense) => new Set((expense.exclusions || []).map((item) => item.professionalId));
+
 /**
- * Rateio igual entre os participantes, tudo em centavos.
- * Sobra de centavos: quem vem primeiro em ordem alfabética paga 1 centavo a mais,
- * assim a soma das partes é exatamente o total e a soma dos saldos é sempre zero.
+ * Rateio em centavos, respeitando quem ficou de fora de cada gasto.
+ *
+ * - Cada gasto é dividido só entre os participantes dele (membros menos os excluídos).
+ *   Quem pagou e foi excluído fica com parte 0 nesse gasto e paidCents cheio, então o saldo sobe.
+ * - Gastos com o mesmo grupo de participantes são somados antes de dividir. Sem nenhuma exclusão
+ *   existe um único grupo, e o resultado é idêntico ao rateio igual de antes.
+ * - Sobra de centavos: vai para quem tem menos "centavos extras" acumulados (empate: ordem alfabética).
+ *   Assim, com vários grupos, ninguém paga sempre o centavo a mais.
+ * - A soma das partes é exatamente o total e a soma dos saldos é sempre zero.
+ * - Se um gasto excluir todos os membros (ex.: os restantes foram desativados), ele volta a ser
+ *   dividido entre todos, para nunca dividir por zero.
  */
 const calculateBalances = (professionals, expenses) => {
   const members = professionals.filter((professional) => !professional.isCashbox);
@@ -61,18 +72,47 @@ const calculateBalances = (professionals, expenses) => {
   const sorted = [...members].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR') || a.id.localeCompare(b.id));
 
   const paidByProfessional = new Map();
-  let totalCents = 0;
+  const groups = new Map(); // chave dos participantes -> { participants, totalCents }
+
   expenses.forEach((expense) => {
-    totalCents += expense.amountCents;
     paidByProfessional.set(expense.paidById, (paidByProfessional.get(expense.paidById) || 0) + expense.amountCents);
+
+    const excluded = getExcludedIds(expense);
+    let participants = sorted.filter((professional) => !excluded.has(professional.id));
+    if (participants.length === 0) participants = sorted;
+
+    const key = participants.map((professional) => professional.id).join('|');
+    const group = groups.get(key) || { participants, totalCents: 0 };
+    group.totalCents += expense.amountCents;
+    groups.set(key, group);
   });
 
-  const baseShare = Math.floor(totalCents / sorted.length);
-  const remainder = totalCents - baseShare * sorted.length;
+  const shares = new Map(sorted.map((professional) => [professional.id, 0]));
+  const extras = new Map(sorted.map((professional) => [professional.id, 0]));
 
-  const balances = sorted.map((professional, index) => {
+  [...groups.entries()]
+    .sort(([keyA], [keyB]) => keyA.localeCompare(keyB))
+    .forEach(([, { participants, totalCents }]) => {
+      const baseShare = Math.floor(totalCents / participants.length);
+      const remainder = totalCents - baseShare * participants.length;
+
+      participants.forEach((professional) => {
+        shares.set(professional.id, shares.get(professional.id) + baseShare);
+      });
+
+      // sort é estável: em empate de extras, mantém a ordem alfabética
+      [...participants]
+        .sort((a, b) => extras.get(a.id) - extras.get(b.id))
+        .slice(0, remainder)
+        .forEach((professional) => {
+          shares.set(professional.id, shares.get(professional.id) + 1);
+          extras.set(professional.id, extras.get(professional.id) + 1);
+        });
+    });
+
+  const balances = sorted.map((professional) => {
     const paidCents = paidByProfessional.get(professional.id) || 0;
-    const shareCents = baseShare + (index < remainder ? 1 : 0);
+    const shareCents = shares.get(professional.id);
 
     return {
       professionalId: professional.id,
