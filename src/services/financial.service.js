@@ -1,7 +1,10 @@
 const httpStatus = require('http-status');
 const { PrismaClient } = require('@prisma/client');
+const { S3Client, PutObjectCommand, GetObjectCommand } = require('@aws-sdk/client-s3');
+const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const ApiError = require('../utils/ApiError');
 const logger = require('../config/logger');
+const { buildStatementData, renderStatementPdf, StatementIntegrityError } = require('../utils/cycleStatement');
 const {
   getCycleRange,
   getRecurringDate,
@@ -11,11 +14,23 @@ const {
   sumExpenses,
   formatDayMonth,
   parseDateOnly,
+  calculateExpenseShares,
 } = require('../utils/financial');
+const config = require('../config/config');
 
 const prisma = new PrismaClient();
 
+const s3Client = new S3Client({
+  region: config.awsBucketRegion,
+  credentials: {
+    accessKeyId: config.awsAccessKey,
+    secretAccessKey: config.awsSecretKey,
+  },
+});
+
 const CASHBOX_NAME = 'Caixa';
+const STATEMENT_ISSUER = process.env.STATEMENT_ISSUER || ''; // nome da clínica no topo do PDF
+const STATEMENT_LINK_TTL = 60 * 60; // o link do PDF no histórico vale 1 hora (a tela renova a cada consulta)
 
 // ───────────── includes/selects reutilizados ─────────────
 
@@ -55,6 +70,23 @@ const recurringInclude = {
 const categorySelect = { id: true, name: true, type: true, active: true };
 const cashboxSelect = { id: true, name: true, isCashbox: true };
 
+// tudo que o extrato em PDF precisa para detalhar cada gasto
+const statementProfessionalSelect = { id: true, name: true, role: true, isCashbox: true };
+const statementExpenseSelect = {
+  id: true,
+  description: true,
+  amountCents: true,
+  date: true,
+  createdAt: true,
+  paidById: true,
+  category: { select: { name: true, type: true } },
+  exclusions: { select: { professionalId: true, professional: { select: statementProfessionalSelect } } },
+};
+const statementCycleInclude = {
+  participants: { include: { professional: { select: statementProfessionalSelect } } },
+  settlements: true,
+};
+
 // ───────────── helpers internos (lançam ApiError; sempre chamados dentro de um try/catch) ─────────────
 
 const pickCycle = (cycle) => ({
@@ -63,6 +95,7 @@ const pickCycle = (cycle) => ({
   endDate: cycle.endDate,
   status: cycle.status,
   closedAt: cycle.closedAt,
+  hasStatement: Boolean(cycle.statementKey),
 });
 
 const NO_PAYER_VALUES = ['', 'none'];
@@ -275,6 +308,148 @@ const buildClosedSummary = (cycle, expenses) => ({
   })),
 });
 
+// ───────────── extrato em PDF ─────────────
+
+const statementKeyOf = (userId, cycleId) => `private/statements/${userId}/${cycleId}.pdf`;
+
+// Gera o PDF de um ciclo FECHADO, sobe ao S3 (privado) e grava chave + hash no ciclo.
+// Idempotente: pode ser chamada de novo para regenerar. Só emite se tudo conciliar com o fechamento.
+const buildAndStoreStatement = async (userId, cycleId) => {
+  const [cycle, expenses] = await Promise.all([
+    prisma.cycle.findFirst({ where: { id: cycleId, userId }, include: statementCycleInclude }),
+    prisma.expense.findMany({ where: { cycleId, userId }, select: statementExpenseSelect }),
+  ]);
+  if (!cycle) throw new ApiError(httpStatus.NOT_FOUND, 'Ciclo não encontrado.');
+  if (cycle.status !== 'CLOSED') throw new ApiError(httpStatus.CONFLICT, 'O extrato só existe para ciclos fechados.');
+
+  // participantes + quem ficou de fora de algum gasto (pode não ser participante), sem repetição
+  const professionals = [
+    ...new Map(
+      [
+        ...cycle.participants.map((participant) => participant.professional),
+        ...expenses.flatMap((expense) => expense.exclusions.map((exclusion) => exclusion.professional)),
+      ].map((professional) => [professional.id, professional])
+    ).values(),
+  ];
+
+  // MESMA alocação do calculateBalances (que gravou o fechamento): a parte de cada pessoa em cada gasto
+  const sharesByExpense = calculateExpenseShares(
+    cycle.participants.map((participant) => participant.professional),
+    expenses
+  );
+
+  const data = buildStatementData({
+    cycle,
+    expenses,
+    professionals,
+    participants: cycle.participants,
+    settlements: cycle.settlements,
+    splitExpense: (expense) => sharesByExpense.get(expense.id) || {},
+  });
+
+  const { buffer } = await renderStatementPdf(data, { issuer: STATEMENT_ISSUER });
+
+  const key = statementKeyOf(userId, cycleId);
+  await s3Client.send(
+    new PutObjectCommand({
+      Bucket: config.awsBucketName,
+      Key: key,
+      Body: buffer,
+      ContentType: 'application/pdf',
+      ServerSideEncryption: 'AES256', // documento financeiro: privado (sem ACL public-read)
+      Metadata: { verification: data.verificationCode },
+    })
+  );
+
+  await prisma.cycle.update({
+    where: { id: cycleId },
+    data: { statementKey: key, statementHash: data.hash, statementGeneratedAt: new Date() },
+  });
+
+  return { key, verificationCode: data.verificationCode };
+};
+
+// Tentativa logo após o fechamento. Nunca desfaz o fechamento: se falhar, o PDF é gerado sob demanda no download.
+const generateStatementAfterClose = async (userId, cycleId) => {
+  try {
+    await buildAndStoreStatement(userId, cycleId);
+  } catch (error) {
+    // StatementIntegrityError = alerta sério: o fechamento gravado não bate com os gastos
+    if (error instanceof StatementIntegrityError) {
+      logger.error({ message: 'Extrato não conciliou com o fechamento', cycleId, details: error.details });
+    } else {
+      logger.error(error);
+    }
+  }
+};
+
+// (re)gera o extrato de um ciclo fechado, por exemplo se a geração automática falhou
+const regenerateCycleStatement = async (userId, cycleId) => {
+  try {
+    const { verificationCode } = await buildAndStoreStatement(userId, cycleId);
+    return { verificationCode };
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    if (error instanceof StatementIntegrityError) {
+      logger.error({ message: 'Extrato não conciliou com o fechamento', cycleId, details: error.details });
+      throw new ApiError(
+        httpStatus.INTERNAL_SERVER_ERROR,
+        'O extrato não bate com o fechamento gravado, então não foi emitido. Verifique os lançamentos do ciclo.'
+      );
+    }
+    logger.error(error);
+    throw new ApiError(httpStatus.INTERNAL_SERVER_ERROR, 'Não foi possível gerar o extrato do ciclo.');
+  }
+};
+
+// Link assinado do PDF. O que fica gravado no ciclo é a CHAVE do arquivo (statementKey): um link assinado expira
+// (no máximo 7 dias), então ele é gerado a cada consulta. Assinar é um cálculo local, sem chamada de rede.
+// Falha ao assinar nunca derruba a tela: devolve null.
+const signStatementUrl = async ({ statementKey, startDate }) => {
+  if (!statementKey) return null;
+  try {
+    return await getSignedUrl(
+      s3Client,
+      new GetObjectCommand({
+        Bucket: config.awsBucketName,
+        Key: statementKey,
+        ResponseContentType: 'application/pdf',
+        ResponseContentDisposition: `attachment; filename="fechamento-${startDate.toISOString().slice(0, 10)}.pdf"`,
+      }),
+      { expiresIn: STATEMENT_LINK_TTL }
+    );
+  } catch (error) {
+    logger.error(error);
+    return null;
+  }
+};
+
+// link para baixar o PDF; se ainda não existir (a geração automática falhou), gera na hora
+const getCycleStatementUrl = async (userId, cycleId) => {
+  try {
+    const cycle = await prisma.cycle.findFirst({
+      where: { id: cycleId, userId },
+      select: { status: true, statementKey: true, startDate: true },
+    });
+    if (!cycle) throw new ApiError(httpStatus.NOT_FOUND, 'Ciclo não encontrado.');
+    if (cycle.status !== 'CLOSED') throw new ApiError(httpStatus.CONFLICT, 'O extrato só existe para ciclos fechados.');
+
+    const statementKey = cycle.statementKey || (await buildAndStoreStatement(userId, cycleId)).key;
+    return { url: await signStatementUrl({ statementKey, startDate: cycle.startDate }) };
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    if (error instanceof StatementIntegrityError) {
+      logger.error({ message: 'Extrato não conciliou com o fechamento', cycleId, details: error.details });
+      throw new ApiError(
+        httpStatus.INTERNAL_SERVER_ERROR,
+        'O extrato não bate com o fechamento gravado, então não foi emitido. Verifique os lançamentos do ciclo.'
+      );
+    }
+    logger.error(error);
+    throw new ApiError(httpStatus.INTERNAL_SERVER_ERROR, 'Não foi possível obter o extrato do ciclo.');
+  }
+};
+
 // ───────────── ciclos ─────────────
 
 const getCurrentCycle = async (userId) => {
@@ -300,7 +475,8 @@ const getCycleSummary = async (userId, cycleId) => {
       select: isOpen ? expenseSplitSelect : expenseTotalsSelect,
     });
 
-    return isOpen ? await buildOpenSummary(cycle, expenses, userId) : buildClosedSummary(cycle, expenses);
+    if (isOpen) return await buildOpenSummary(cycle, expenses, userId);
+    return { ...buildClosedSummary(cycle, expenses), statementUrl: await signStatementUrl(cycle) };
   } catch (error) {
     if (error instanceof ApiError) throw error;
     logger.error(error);
@@ -323,11 +499,14 @@ const getClosedCycles = async (userId, limit = 24) => {
       select: expenseTotalsSelect,
     });
 
-    return cycles.map((cycle) =>
-      buildClosedSummary(
-        cycle,
-        expenses.filter((expense) => expense.cycleId === cycle.id)
-      )
+    return await Promise.all(
+      cycles.map(async (cycle) => ({
+        ...buildClosedSummary(
+          cycle,
+          expenses.filter((expense) => expense.cycleId === cycle.id)
+        ),
+        statementUrl: await signStatementUrl(cycle),
+      }))
     );
   } catch (error) {
     if (error instanceof ApiError) throw error;
@@ -342,7 +521,6 @@ const closeCycle = async (userId, cycleId) => {
     if (!cycle) throw new ApiError(httpStatus.NOT_FOUND, 'Ciclo não encontrado.');
     if (cycle.status === 'CLOSED') throw new ApiError(httpStatus.CONFLICT, 'Este ciclo já está fechado.');
 
-    // para permitir fechamento antecipado, remova esta checagem
     if (getTodayInBrazil() < cycle.endDate) {
       throw new ApiError(
         httpStatus.CONFLICT,
@@ -390,6 +568,9 @@ const closeCycle = async (userId, cycleId) => {
       },
       { timeout: 15000 }
     );
+
+    // fora da transação: upload ao S3 não pode estourar o timeout nem desfazer o fechamento
+    await generateStatementAfterClose(userId, cycleId);
 
     return await getCycleSummary(userId, cycleId);
   } catch (error) {
@@ -698,6 +879,8 @@ module.exports = {
   getCycleSummary,
   getClosedCycles,
   closeCycle,
+  getCycleStatementUrl,
+  regenerateCycleStatement,
   getCashbox,
   getExpenses,
   createExpense,

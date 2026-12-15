@@ -50,6 +50,59 @@ const sumExpenses = (expenses) =>
 // ids de quem NÃO entra no rateio do gasto (expense.exclusions = [{ professionalId }])
 const getExcludedIds = (expense) => new Set((expense.exclusions || []).map((item) => item.professionalId));
 
+// ───────────── rateio (fonte única: calculateBalances e o extrato em PDF usam as mesmas funções) ─────────────
+
+// membros do rateio (sem o caixa), em ordem alfabética
+const sortMembers = (professionals) =>
+  professionals
+    .filter((professional) => !professional.isCashbox)
+    .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR') || a.id.localeCompare(b.id));
+
+// Agrupa os gastos pelo conjunto de participantes. Se um gasto excluir todos os membros
+// (ex.: os restantes foram desativados), ele volta a ser dividido entre todos, para nunca dividir por zero.
+const buildGroups = (sorted, expenses) =>
+  expenses.reduce((groups, expense) => {
+    const excluded = getExcludedIds(expense);
+    const remaining = sorted.filter((professional) => !excluded.has(professional.id));
+    const participants = remaining.length === 0 ? sorted : remaining;
+
+    const key = participants.map((professional) => professional.id).join('|');
+    const group = groups.get(key) || { participants, totalCents: 0, expenses: [] };
+    group.totalCents += expense.amountCents;
+    group.expenses.push(expense);
+    groups.set(key, group);
+    return groups;
+  }, new Map());
+
+// Divide o total de cada grupo. Sobra de centavos: vai para quem tem menos "centavos extras" acumulados
+// (empate: ordem alfabética), assim ninguém paga sempre o centavo a mais. Cada grupo recebe `allocation`
+// (professionalId -> centavos).
+const allocateGroups = (groups) => {
+  const extras = new Map();
+  const extrasOf = (id) => extras.get(id) || 0;
+
+  return [...groups.entries()]
+    .sort(([keyA], [keyB]) => keyA.localeCompare(keyB))
+    .map(([, group]) => {
+      const baseShare = Math.floor(group.totalCents / group.participants.length);
+      const remainder = group.totalCents - baseShare * group.participants.length;
+
+      // sort é estável: em empate de extras, mantém a ordem alfabética
+      const winners = new Set(
+        [...group.participants]
+          .sort((a, b) => extrasOf(a.id) - extrasOf(b.id))
+          .slice(0, remainder)
+          .map((professional) => professional.id)
+      );
+      winners.forEach((id) => extras.set(id, extrasOf(id) + 1));
+
+      return {
+        ...group,
+        allocation: new Map(group.participants.map((p) => [p.id, baseShare + (winners.has(p.id) ? 1 : 0)])),
+      };
+    });
+};
+
 /**
  * Rateio em centavos, respeitando quem ficou de fora de cada gasto.
  *
@@ -57,62 +110,25 @@ const getExcludedIds = (expense) => new Set((expense.exclusions || []).map((item
  *   Quem pagou e foi excluído fica com parte 0 nesse gasto e paidCents cheio, então o saldo sobe.
  * - Gastos com o mesmo grupo de participantes são somados antes de dividir. Sem nenhuma exclusão
  *   existe um único grupo, e o resultado é idêntico ao rateio igual de antes.
- * - Sobra de centavos: vai para quem tem menos "centavos extras" acumulados (empate: ordem alfabética).
- *   Assim, com vários grupos, ninguém paga sempre o centavo a mais.
  * - A soma das partes é exatamente o total e a soma dos saldos é sempre zero.
- * - Se um gasto excluir todos os membros (ex.: os restantes foram desativados), ele volta a ser
- *   dividido entre todos, para nunca dividir por zero.
  */
 const calculateBalances = (professionals, expenses) => {
-  const members = professionals.filter((professional) => !professional.isCashbox);
   const cashbox = professionals.find((professional) => professional.isCashbox);
+  const sorted = sortMembers(professionals);
 
-  if (members.length === 0) return [];
-
-  const sorted = [...members].sort((a, b) => a.name.localeCompare(b.name, 'pt-BR') || a.id.localeCompare(b.id));
+  if (sorted.length === 0) return [];
 
   const paidByProfessional = new Map();
-  const groups = new Map(); // chave dos participantes -> { participants, totalCents }
-
   expenses.forEach((expense) => {
     paidByProfessional.set(expense.paidById, (paidByProfessional.get(expense.paidById) || 0) + expense.amountCents);
-
-    const excluded = getExcludedIds(expense);
-    let participants = sorted.filter((professional) => !excluded.has(professional.id));
-    if (participants.length === 0) participants = sorted;
-
-    const key = participants.map((professional) => professional.id).join('|');
-    const group = groups.get(key) || { participants, totalCents: 0 };
-    group.totalCents += expense.amountCents;
-    groups.set(key, group);
   });
 
-  const shares = new Map(sorted.map((professional) => [professional.id, 0]));
-  const extras = new Map(sorted.map((professional) => [professional.id, 0]));
-
-  [...groups.entries()]
-    .sort(([keyA], [keyB]) => keyA.localeCompare(keyB))
-    .forEach(([, { participants, totalCents }]) => {
-      const baseShare = Math.floor(totalCents / participants.length);
-      const remainder = totalCents - baseShare * participants.length;
-
-      participants.forEach((professional) => {
-        shares.set(professional.id, shares.get(professional.id) + baseShare);
-      });
-
-      // sort é estável: em empate de extras, mantém a ordem alfabética
-      [...participants]
-        .sort((a, b) => extras.get(a.id) - extras.get(b.id))
-        .slice(0, remainder)
-        .forEach((professional) => {
-          shares.set(professional.id, shares.get(professional.id) + 1);
-          extras.set(professional.id, extras.get(professional.id) + 1);
-        });
-    });
+  const allocated = allocateGroups(buildGroups(sorted, expenses));
+  const shareOf = (id) => allocated.reduce((acc, group) => acc + (group.allocation.get(id) || 0), 0);
 
   const balances = sorted.map((professional) => {
     const paidCents = paidByProfessional.get(professional.id) || 0;
-    const shareCents = shares.get(professional.id);
+    const shareCents = shareOf(professional.id);
 
     return {
       professionalId: professional.id,
@@ -137,6 +153,50 @@ const calculateBalances = (professionals, expenses) => {
   }
 
   return balances;
+};
+
+// Abre a parte de cada pessoa em cada gasto de um grupo (para o extrato em PDF).
+// Cada gasto recebe o piso da divisão; os centavos que sobram de cada gasto são distribuídos de forma que
+// (1) cada gasto some exatamente o seu valor e (2) o total de cada pessoa seja igual ao da alocação do grupo.
+const splitGroupByExpense = ({ participants, expenses, allocation }) => {
+  const count = participants.length;
+  const ordered = [...expenses].sort(
+    (a, b) =>
+      new Date(a.date) - new Date(b.date) || new Date(a.createdAt) - new Date(b.createdAt) || a.id.localeCompare(b.id)
+  );
+  const floors = ordered.map((expense) => Math.floor(expense.amountCents / count));
+  const rests = ordered.map((expense, index) => expense.amountCents - floors[index] * count);
+  const floorSum = floors.reduce((acc, value) => acc + value, 0);
+
+  // centavos extras que cada pessoa ainda precisa receber para fechar com a alocação do grupo
+  const needed = new Map(participants.map((p) => [p.id, allocation.get(p.id) - floorSum]));
+  const neededTotal = [...needed.values()].reduce((acc, value) => acc + value, 0);
+  const restTotal = rests.reduce((acc, value) => acc + value, 0);
+  if ([...needed.values()].some((value) => value < 0) || neededTotal !== restTotal) {
+    throw new Error('Rateio por gasto inconsistente com a alocação do grupo.');
+  }
+
+  return ordered.map((expense, index) => {
+    // quem ainda precisa de mais centavos recebe primeiro (empate: ordem alfabética)
+    const winners = [...participants].sort((a, b) => needed.get(b.id) - needed.get(a.id)).slice(0, rests[index]);
+    if (winners.some((p) => needed.get(p.id) <= 0))
+      throw new Error('Rateio por gasto inconsistente com a alocação do grupo.');
+    winners.forEach((p) => needed.set(p.id, needed.get(p.id) - 1));
+
+    const winnerIds = new Set(winners.map((p) => p.id));
+    return [expense.id, Object.fromEntries(participants.map((p) => [p.id, floors[index] + (winnerIds.has(p.id) ? 1 : 0)]))];
+  });
+};
+
+/**
+ * Parte de cada pessoa em cada gasto: Map(expenseId -> { [professionalId]: centavos }).
+ * Usa a mesma alocação do calculateBalances, então a soma por pessoa é igual ao shareCents do fechamento.
+ * `expenses` precisa ter id, amountCents, date, createdAt e exclusions.
+ */
+const calculateExpenseShares = (professionals, expenses) => {
+  const sorted = sortMembers(professionals);
+  if (sorted.length === 0) return new Map();
+  return new Map(allocateGroups(buildGroups(sorted, expenses)).flatMap(splitGroupByExpense));
 };
 
 const buildTransfer = (from, to, amountCents) => ({
@@ -228,5 +288,6 @@ module.exports = {
   formatDayMonth,
   sumExpenses,
   calculateBalances,
+  calculateExpenseShares,
   suggestTransfers,
 };

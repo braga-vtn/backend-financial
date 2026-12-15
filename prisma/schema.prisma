@@ -92,18 +92,21 @@ model Category {
 }
 
 model Cycle {
-  id           String             @id @default(cuid())
-  startDate    DateTime           @db.Date
-  endDate      DateTime           @db.Date
-  status       CycleStatus        @default(OPEN)
-  closedAt     DateTime?
-  createdAt    DateTime           @default(now())
-  updatedAt    DateTime           @updatedAt
-  userId       String
-  User         User               @relation(fields: [userId], references: [clerkId], onDelete: Cascade)
-  expenses     Expense[]
-  participants CycleParticipant[]
-  settlements  Settlement[]
+  id                   String             @id @default(cuid())
+  startDate            DateTime           @db.Date
+  endDate              DateTime           @db.Date
+  status               CycleStatus        @default(OPEN)
+  closedAt             DateTime?
+  statementKey         String?
+  statementHash        String?
+  statementGeneratedAt DateTime?
+  createdAt            DateTime           @default(now())
+  updatedAt            DateTime           @updatedAt
+  userId               String
+  User                 User               @relation(fields: [userId], references: [clerkId], onDelete: Cascade)
+  expenses             Expense[]
+  participants         CycleParticipant[]
+  settlements          Settlement[]
 
   @@unique([userId, startDate])
   @@index([userId, status])
