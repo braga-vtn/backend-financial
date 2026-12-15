@@ -8,18 +8,21 @@ datasource db {
 }
 
 model User {
-  id               Int                @id @default(autoincrement())
-  clerkId          String             @unique @default(cuid())
-  email            String             @unique
-  password         String
-  updatedAt        DateTime           @default(now()) @updatedAt
-  createdAt        DateTime           @default(now())
-  Token            Token[]
-  Professional     Professional[]
-  Category         Category[]
-  Cycle            Cycle[]
-  Expense          Expense[]
-  RecurringExpense RecurringExpense[]
+  id                Int                @id @default(autoincrement())
+  clerkId           String             @unique @default(cuid())
+  email             String             @unique
+  password          String
+  updatedAt         DateTime           @default(now()) @updatedAt
+  createdAt         DateTime           @default(now())
+  activeWorkspaceId String?
+  activeWorkspace   Workspace?         @relation("ActiveWorkspace", fields: [activeWorkspaceId], references: [id], onDelete: SetNull)
+  workspaces        Workspace[]        @relation("WorkspaceOwner")
+  Token             Token[]
+  Professional      Professional[]
+  Category          Category[]
+  Cycle             Cycle[]
+  Expense           Expense[]
+  RecurringExpense  RecurringExpense[]
 }
 
 enum TokenType {
@@ -39,6 +42,26 @@ model Token {
   User      User      @relation(fields: [userId], references: [clerkId], onDelete: Cascade)
 }
 
+model Workspace {
+  id        String   @id @default(cuid())
+  name      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+  ownerId   String
+  owner     User     @relation("WorkspaceOwner", fields: [ownerId], references: [clerkId], onDelete: Cascade)
+
+  activeFor User[] @relation("ActiveWorkspace")
+
+  professionals     Professional[]
+  categories        Category[]
+  cycles            Cycle[]
+  expenses          Expense[]
+  recurringExpenses RecurringExpense[]
+
+  @@index([ownerId])
+  @@map("workspaces")
+}
+
 model Professional {
   id                 String               @id @default(cuid())
   name               String
@@ -51,7 +74,9 @@ model Professional {
   createdAt          DateTime             @default(now())
   updatedAt          DateTime             @updatedAt
   userId             String
+  workspaceId        String
   User               User                 @relation(fields: [userId], references: [clerkId], onDelete: Cascade)
+  workspace          Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
   expenses           Expense[]
   recurringExpenses  RecurringExpense[]
   cycleParticipants  CycleParticipant[]
@@ -61,7 +86,8 @@ model Professional {
   RecurringExclusion RecurringExclusion[]
 
   @@index([active])
-  @@index([userId, isCashbox])
+  @@index([workspaceId, isCashbox])
+  @@index([workspaceId, active])
   @@map("professionals")
 }
 
@@ -83,11 +109,13 @@ model Category {
   createdAt         DateTime           @default(now())
   updatedAt         DateTime           @updatedAt
   userId            String
+  workspaceId       String
   User              User               @relation(fields: [userId], references: [clerkId], onDelete: Cascade)
+  workspace         Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
   expenses          Expense[]
   recurringExpenses RecurringExpense[]
 
-  @@unique([userId, name])
+  @@unique([workspaceId, name])
   @@map("categories")
 }
 
@@ -103,13 +131,15 @@ model Cycle {
   createdAt            DateTime           @default(now())
   updatedAt            DateTime           @updatedAt
   userId               String
+  workspaceId          String
   User                 User               @relation(fields: [userId], references: [clerkId], onDelete: Cascade)
+  workspace            Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
   expenses             Expense[]
   participants         CycleParticipant[]
   settlements          Settlement[]
 
-  @@unique([userId, startDate])
-  @@index([userId, status])
+  @@unique([workspaceId, startDate])
+  @@index([workspaceId, status])
   @@map("cycles")
 }
 
@@ -125,15 +155,17 @@ model Expense {
   categoryId  String
   recurringId String?
   userId      String
+  workspaceId String
   cycle       Cycle              @relation(fields: [cycleId], references: [id], onDelete: Restrict)
   paidBy      Professional       @relation(fields: [paidById], references: [id], onDelete: Restrict)
   category    Category           @relation(fields: [categoryId], references: [id], onDelete: Restrict)
   recurring   RecurringExpense?  @relation(fields: [recurringId], references: [id], onDelete: SetNull)
   User        User               @relation(fields: [userId], references: [clerkId], onDelete: Cascade)
+  workspace   Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
   exclusions  ExpenseExclusion[]
 
   @@unique([recurringId, cycleId])
-  @@index([userId, cycleId])
+  @@index([workspaceId, cycleId])
   @@index([paidById])
   @@index([categoryId])
   @@map("expenses")
@@ -148,15 +180,17 @@ model RecurringExpense {
   createdAt       DateTime             @default(now())
   updatedAt       DateTime             @updatedAt
   userId          String
+  workspaceId     String
   defaultPaidById String?
   categoryId      String
   category        Category             @relation(fields: [categoryId], references: [id], onDelete: Restrict)
   defaultPaidBy   Professional?        @relation(fields: [defaultPaidById], references: [id], onDelete: SetNull)
   User            User                 @relation(fields: [userId], references: [clerkId], onDelete: Cascade)
+  workspace       Workspace  @relation(fields: [workspaceId], references: [id], onDelete: Restrict)
   expenses        Expense[]
   exclusions      RecurringExclusion[]
 
-  @@index([userId, active])
+  @@index([workspaceId, active])
   @@map("recurring_expenses")
 }
 

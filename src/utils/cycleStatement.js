@@ -218,7 +218,7 @@ const CW = PAGE_W - M * 2;
 const BOTTOM = PAGE_H - 64;
 const TOP = 70;
 
-const renderStatementPdf = (data, { title = 'Extrato de fechamento de ciclo', issuer = '', issuedAt = new Date() } = {}) =>
+const renderStatementPdf = (data, { title = 'Fechamento do mês', issuer = '', issuedAt = new Date() } = {}) =>
   new Promise((resolve, reject) => {
     const periodLabel = `${fmtDate(data.cycle.startDate)} a ${fmtDate(data.cycle.endDate)}`;
     const doc = new PDFDocument({

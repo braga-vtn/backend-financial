@@ -4,6 +4,7 @@ const generateRoute = require('./generate-token.route');
 const authRoute = require('./auth.route');
 const professionalsRoute = require('./professionals.route');
 const financialRoute = require('./financial.route');
+const workspaceRoute = require('./workspace.route');
 
 const router = express.Router();
 
@@ -19,6 +20,10 @@ const defaultRoutes = [
   {
     path: '/financial',
     route: financialRoute,
+  },
+  {
+    path: '/workspace',
+    route: workspaceRoute,
   },
 ];
 

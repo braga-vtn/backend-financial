@@ -17,6 +17,7 @@ const {
   calculateExpenseShares,
 } = require('../utils/financial');
 const config = require('../config/config');
+const { getActiveWorkspaceId } = require('./workspace.service'); // WORKSPACE
 
 const prisma = new PrismaClient();
 
@@ -88,6 +89,8 @@ const statementCycleInclude = {
 };
 
 // ───────────── helpers internos (lançam ApiError; sempre chamados dentro de um try/catch) ─────────────
+// WORKSPACE: todo helper recebe o workspaceId (vindo de getActiveWorkspaceId) e filtra por ele.
+// O userId continua sendo gravado nos registros novos (quem criou), mas não é mais o filtro.
 
 const pickCycle = (cycle) => ({
   id: cycle.id,
@@ -110,15 +113,23 @@ const withExcluded = ({ exclusions = [], ...rest }) => ({
 
 const toCreateExclusions = (ids) => ({ create: ids.map((professionalId) => ({ professionalId })) });
 
-// get-or-create: o @@unique([userId, startDate]) evita ciclo duplicado em requisições simultâneas
-const getOrCreateCycle = (userId, { startDate, endDate }) =>
-  prisma.cycle.upsert({
-    where: { userId_startDate: { userId, startDate } },
-    update: {},
-    create: { userId, startDate, endDate },
-  });
+// get-or-create: o @@unique([workspaceId, startDate]) evita ciclo duplicado em requisições simultâneas.
+// Usa findFirst + create (em vez de upsert) para não depender do tipo do unique composto com campo opcional.
+const getOrCreateCycle = async (userId, workspaceId, { startDate, endDate }) => {
+  const find = () => prisma.cycle.findFirst({ where: { workspaceId, startDate } });
 
-const getOrCreateCycleByDate = (userId, date) => getOrCreateCycle(userId, getCycleRange(date));
+  const existing = await find();
+  if (existing) return existing;
+
+  try {
+    return await prisma.cycle.create({ data: { userId, workspaceId, startDate, endDate } });
+  } catch (error) {
+    if (error.code === 'P2002') return find(); // outra requisição criou primeiro
+    throw error;
+  }
+};
+
+const getOrCreateCycleByDate = (userId, workspaceId, date) => getOrCreateCycle(userId, workspaceId, getCycleRange(date));
 
 const assertCycleOpen = (cycle) => {
   if (cycle.status === 'CLOSED') {
@@ -129,17 +140,17 @@ const assertCycleOpen = (cycle) => {
   }
 };
 
-// get-or-create. O índice único parcial garante um caixa por usuário mesmo com requisições simultâneas.
+// get-or-create. O índice único parcial (por workspaceId) garante um caixa por workspace mesmo com requisições simultâneas.
 // Chame FORA de $transaction (um erro de unique dentro de tx aborta a transação inteira no Postgres).
-const getOrCreateCashbox = async (userId) => {
-  const find = () => prisma.professional.findFirst({ where: { userId, isCashbox: true }, select: cashboxSelect });
+const getOrCreateCashbox = async (userId, workspaceId) => {
+  const find = () => prisma.professional.findFirst({ where: { workspaceId, isCashbox: true }, select: cashboxSelect });
 
   const existing = await find();
   if (existing) return existing;
 
   try {
     return await prisma.professional.create({
-      data: { userId, name: CASHBOX_NAME, isCashbox: true },
+      data: { userId, workspaceId, name: CASHBOX_NAME, isCashbox: true },
       select: cashboxSelect,
     });
   } catch (error) {
@@ -148,9 +159,9 @@ const getOrCreateCashbox = async (userId) => {
   }
 };
 
-const assertProfessional = async (userId, professionalId) => {
+const assertProfessional = async (workspaceId, professionalId) => {
   const professional = await prisma.professional.findFirst({
-    where: { id: professionalId, userId },
+    where: { id: professionalId, workspaceId },
     select: { active: true, isCashbox: true },
   });
 
@@ -162,16 +173,16 @@ const assertProfessional = async (userId, professionalId) => {
 };
 
 // Valida a lista de quem não entra no rateio e devolve os ids sem repetição.
-// - todos precisam ser do usuário (inativos são aceitos: o lançamento antigo pode já ter um)
+// - todos precisam ser do workspace (inativos são aceitos: o lançamento antigo pode já ter um)
 // - o caixa não participa do rateio, então não faz sentido excluí-lo
 // - pelo menos um profissional ativo precisa continuar no rateio
-const assertExclusions = async (userId, excludedIds = []) => {
+const assertExclusions = async (workspaceId, excludedIds = []) => {
   const ids = [...new Set(excludedIds)];
   if (ids.length === 0) return ids;
 
   const [selected, eligible] = await Promise.all([
-    prisma.professional.findMany({ where: { id: { in: ids }, userId }, select: { id: true, isCashbox: true } }),
-    prisma.professional.findMany({ where: { userId, active: true, isCashbox: false }, select: { id: true } }),
+    prisma.professional.findMany({ where: { id: { in: ids }, workspaceId }, select: { id: true, isCashbox: true } }),
+    prisma.professional.findMany({ where: { workspaceId, active: true, isCashbox: false }, select: { id: true } }),
   ]);
 
   if (selected.length !== ids.length) throw new ApiError(httpStatus.NOT_FOUND, 'Profissional não encontrado.');
@@ -188,25 +199,25 @@ const assertExclusions = async (userId, excludedIds = []) => {
 };
 
 // pagador padrão do custo fixo: vazio ou o próprio caixa viram null ("Caixa")
-const resolveDefaultPayer = async (userId, value) => {
+const resolveDefaultPayer = async (workspaceId, value) => {
   const id = normalizePayerId(value) || null;
   if (!id) return null;
 
-  const professional = await assertProfessional(userId, id);
+  const professional = await assertProfessional(workspaceId, id);
   return professional.isCashbox ? null : id;
 };
 
-const assertCategory = async (userId, categoryId) => {
-  const category = await prisma.category.findFirst({ where: { id: categoryId, userId }, select: { active: true } });
+const assertCategory = async (workspaceId, categoryId) => {
+  const category = await prisma.category.findFirst({ where: { id: categoryId, workspaceId }, select: { active: true } });
   if (!category) throw new ApiError(httpStatus.NOT_FOUND, 'Categoria não encontrada.');
   if (!category.active) {
     throw new ApiError(httpStatus.NOT_ACCEPTABLE, 'Essa categoria está arquivada. Escolha outra ou reative-a.');
   }
 };
 
-const assertCategoryNameAvailable = async (userId, name, ignoreId) => {
+const assertCategoryNameAvailable = async (workspaceId, name, ignoreId) => {
   const duplicated = await prisma.category.findFirst({
-    where: { userId, name: { equals: name, mode: 'insensitive' }, ...(ignoreId && { NOT: { id: ignoreId } }) },
+    where: { workspaceId, name: { equals: name, mode: 'insensitive' }, ...(ignoreId && { NOT: { id: ignoreId } }) },
     select: { id: true },
   });
   if (duplicated) throw new ApiError(httpStatus.CONFLICT, 'Já existe uma categoria com esse nome.');
@@ -214,9 +225,9 @@ const assertCategoryNameAvailable = async (userId, name, ignoreId) => {
 
 // Cria os lançamentos dos custos fixos ativos que ainda não existem no ciclo.
 // Sem pagador padrão ativo, o lançamento sai no caixa. As exclusões do custo fixo são copiadas para o gasto.
-const generateRecurringExpenses = async (userId, cycle) => {
+const generateRecurringExpenses = async (userId, workspaceId, cycle) => {
   const recurring = await prisma.recurringExpense.findMany({
-    where: { userId, active: true, expenses: { none: { cycleId: cycle.id } } }, // só os que faltam
+    where: { workspaceId, active: true, expenses: { none: { cycleId: cycle.id } } }, // só os que faltam
     include: {
       defaultPaidBy: { select: { active: true } },
       exclusions: { select: { professionalId: true } },
@@ -226,7 +237,7 @@ const generateRecurringExpenses = async (userId, cycle) => {
   if (recurring.length === 0) return;
 
   const hasPayer = (item) => Boolean(item.defaultPaidById && item.defaultPaidBy?.active);
-  const cashboxId = recurring.every(hasPayer) ? null : (await getOrCreateCashbox(userId)).id;
+  const cashboxId = recurring.every(hasPayer) ? null : (await getOrCreateCashbox(userId, workspaceId)).id;
 
   // createMany não cria relações aninhadas, então cada gasto é criado com suas exclusões.
   // P2002 (@@unique([recurringId, cycleId])) = outra requisição gerou primeiro: ignora, como o skipDuplicates.
@@ -239,6 +250,7 @@ const generateRecurringExpenses = async (userId, cycle) => {
             amountCents: item.amountCents,
             date: getRecurringDate(item.dayOfMonth, cycle),
             userId,
+            workspaceId,
             cycleId: cycle.id,
             paidById: hasPayer(item) ? item.defaultPaidById : cashboxId,
             categoryId: item.categoryId,
@@ -253,20 +265,20 @@ const generateRecurringExpenses = async (userId, cycle) => {
   );
 };
 
-const syncCurrentCycle = async (userId) => {
-  const cycle = await getOrCreateCycleByDate(userId, getTodayInBrazil());
-  if (cycle.status === 'OPEN') await generateRecurringExpenses(userId, cycle);
+const syncCurrentCycle = async (userId, workspaceId) => {
+  const cycle = await getOrCreateCycleByDate(userId, workspaceId, getTodayInBrazil());
+  if (cycle.status === 'OPEN') await generateRecurringExpenses(userId, workspaceId, cycle);
   return cycle;
 };
 
 // participantes do rateio em um ciclo aberto: profissionais ativos + quem pagou algo no ciclo.
 // O caixa só entra se pagou algo no ciclo, e nunca como "ativo".
 // `expenses` precisa vir com `exclusions` (expenseSplitSelect) para o rateio respeitar quem ficou de fora.
-const computeLiveBalances = async (client, userId, expenses) => {
+const computeLiveBalances = async (client, workspaceId, expenses) => {
   const payerIds = [...new Set(expenses.map((expense) => expense.paidById))];
   const professionals = await client.professional.findMany({
     where: {
-      userId,
+      workspaceId,
       OR: [{ active: true, isCashbox: false }, { id: { in: payerIds } }],
     },
     select: { id: true, name: true, isCashbox: true },
@@ -274,8 +286,8 @@ const computeLiveBalances = async (client, userId, expenses) => {
   return calculateBalances(professionals, expenses);
 };
 
-const buildOpenSummary = async (cycle, expenses, userId) => {
-  const balances = await computeLiveBalances(prisma, userId, expenses);
+const buildOpenSummary = async (cycle, expenses, workspaceId) => {
+  const balances = await computeLiveBalances(prisma, workspaceId, expenses);
   const transfers = suggestTransfers(balances).map((transfer) => ({ id: null, paidAt: null, ...transfer }));
 
   return { cycle: pickCycle(cycle), ...sumExpenses(expenses), balances, transfers };
@@ -310,14 +322,15 @@ const buildClosedSummary = (cycle, expenses) => ({
 
 // ───────────── extrato em PDF ─────────────
 
+// a chave no S3 continua com o userId (cycleId já é único), então extratos antigos seguem válidos
 const statementKeyOf = (userId, cycleId) => `private/statements/${userId}/${cycleId}.pdf`;
 
 // Gera o PDF de um ciclo FECHADO, sobe ao S3 (privado) e grava chave + hash no ciclo.
 // Idempotente: pode ser chamada de novo para regenerar. Só emite se tudo conciliar com o fechamento.
-const buildAndStoreStatement = async (userId, cycleId) => {
+const buildAndStoreStatement = async (userId, workspaceId, cycleId) => {
   const [cycle, expenses] = await Promise.all([
-    prisma.cycle.findFirst({ where: { id: cycleId, userId }, include: statementCycleInclude }),
-    prisma.expense.findMany({ where: { cycleId, userId }, select: statementExpenseSelect }),
+    prisma.cycle.findFirst({ where: { id: cycleId, workspaceId }, include: statementCycleInclude }),
+    prisma.expense.findMany({ where: { cycleId, workspaceId }, select: statementExpenseSelect }),
   ]);
   if (!cycle) throw new ApiError(httpStatus.NOT_FOUND, 'Ciclo não encontrado.');
   if (cycle.status !== 'CLOSED') throw new ApiError(httpStatus.CONFLICT, 'O extrato só existe para ciclos fechados.');
@@ -370,9 +383,9 @@ const buildAndStoreStatement = async (userId, cycleId) => {
 };
 
 // Tentativa logo após o fechamento. Nunca desfaz o fechamento: se falhar, o PDF é gerado sob demanda no download.
-const generateStatementAfterClose = async (userId, cycleId) => {
+const generateStatementAfterClose = async (userId, workspaceId, cycleId) => {
   try {
-    await buildAndStoreStatement(userId, cycleId);
+    await buildAndStoreStatement(userId, workspaceId, cycleId);
   } catch (error) {
     // StatementIntegrityError = alerta sério: o fechamento gravado não bate com os gastos
     if (error instanceof StatementIntegrityError) {
@@ -386,7 +399,8 @@ const generateStatementAfterClose = async (userId, cycleId) => {
 // (re)gera o extrato de um ciclo fechado, por exemplo se a geração automática falhou
 const regenerateCycleStatement = async (userId, cycleId) => {
   try {
-    const { verificationCode } = await buildAndStoreStatement(userId, cycleId);
+    const workspaceId = await getActiveWorkspaceId(userId);
+    const { verificationCode } = await buildAndStoreStatement(userId, workspaceId, cycleId);
     return { verificationCode };
   } catch (error) {
     if (error instanceof ApiError) throw error;
@@ -427,14 +441,15 @@ const signStatementUrl = async ({ statementKey, startDate }) => {
 // link para baixar o PDF; se ainda não existir (a geração automática falhou), gera na hora
 const getCycleStatementUrl = async (userId, cycleId) => {
   try {
+    const workspaceId = await getActiveWorkspaceId(userId);
     const cycle = await prisma.cycle.findFirst({
-      where: { id: cycleId, userId },
+      where: { id: cycleId, workspaceId },
       select: { status: true, statementKey: true, startDate: true },
     });
     if (!cycle) throw new ApiError(httpStatus.NOT_FOUND, 'Ciclo não encontrado.');
     if (cycle.status !== 'CLOSED') throw new ApiError(httpStatus.CONFLICT, 'O extrato só existe para ciclos fechados.');
 
-    const statementKey = cycle.statementKey || (await buildAndStoreStatement(userId, cycleId)).key;
+    const statementKey = cycle.statementKey || (await buildAndStoreStatement(userId, workspaceId, cycleId)).key;
     return { url: await signStatementUrl({ statementKey, startDate: cycle.startDate }) };
   } catch (error) {
     if (error instanceof ApiError) throw error;
@@ -454,7 +469,8 @@ const getCycleStatementUrl = async (userId, cycleId) => {
 
 const getCurrentCycle = async (userId) => {
   try {
-    const cycle = await syncCurrentCycle(userId);
+    const workspaceId = await getActiveWorkspaceId(userId);
+    const cycle = await syncCurrentCycle(userId, workspaceId);
     return pickCycle(cycle);
   } catch (error) {
     if (error instanceof ApiError) throw error;
@@ -465,17 +481,18 @@ const getCurrentCycle = async (userId) => {
 
 const getCycleSummary = async (userId, cycleId) => {
   try {
-    const cycle = await prisma.cycle.findFirst({ where: { id: cycleId, userId }, include: closedCycleInclude });
+    const workspaceId = await getActiveWorkspaceId(userId);
+    const cycle = await prisma.cycle.findFirst({ where: { id: cycleId, workspaceId }, include: closedCycleInclude });
     if (!cycle) throw new ApiError(httpStatus.NOT_FOUND, 'Ciclo não encontrado.');
 
     // ciclo aberto recalcula o rateio (precisa das exclusões); o fechado só lê a foto congelada
     const isOpen = cycle.status === 'OPEN';
     const expenses = await prisma.expense.findMany({
-      where: { cycleId, userId },
+      where: { cycleId, workspaceId },
       select: isOpen ? expenseSplitSelect : expenseTotalsSelect,
     });
 
-    if (isOpen) return await buildOpenSummary(cycle, expenses, userId);
+    if (isOpen) return await buildOpenSummary(cycle, expenses, workspaceId);
     return { ...buildClosedSummary(cycle, expenses), statementUrl: await signStatementUrl(cycle) };
   } catch (error) {
     if (error instanceof ApiError) throw error;
@@ -486,8 +503,9 @@ const getCycleSummary = async (userId, cycleId) => {
 
 const getClosedCycles = async (userId, limit = 24) => {
   try {
+    const workspaceId = await getActiveWorkspaceId(userId);
     const cycles = await prisma.cycle.findMany({
-      where: { userId, status: 'CLOSED' },
+      where: { workspaceId, status: 'CLOSED' },
       orderBy: { startDate: 'desc' },
       take: Number(limit),
       include: closedCycleInclude,
@@ -495,7 +513,7 @@ const getClosedCycles = async (userId, limit = 24) => {
     if (cycles.length === 0) return [];
 
     const expenses = await prisma.expense.findMany({
-      where: { userId, cycleId: { in: cycles.map((cycle) => cycle.id) } },
+      where: { workspaceId, cycleId: { in: cycles.map((cycle) => cycle.id) } },
       select: expenseTotalsSelect,
     });
 
@@ -517,7 +535,8 @@ const getClosedCycles = async (userId, limit = 24) => {
 
 const closeCycle = async (userId, cycleId) => {
   try {
-    const cycle = await prisma.cycle.findFirst({ where: { id: cycleId, userId } });
+    const workspaceId = await getActiveWorkspaceId(userId);
+    const cycle = await prisma.cycle.findFirst({ where: { id: cycleId, workspaceId } });
     if (!cycle) throw new ApiError(httpStatus.NOT_FOUND, 'Ciclo não encontrado.');
     if (cycle.status === 'CLOSED') throw new ApiError(httpStatus.CONFLICT, 'Este ciclo já está fechado.');
 
@@ -532,17 +551,17 @@ const closeCycle = async (userId, cycleId) => {
       async (tx) => {
         // trava o ciclo: se outra requisição fechou primeiro, count = 0
         const locked = await tx.cycle.updateMany({
-          where: { id: cycleId, userId, status: 'OPEN' },
+          where: { id: cycleId, workspaceId, status: 'OPEN' },
           data: { status: 'CLOSED', closedAt: new Date() },
         });
         if (locked.count === 0) throw new ApiError(httpStatus.CONFLICT, 'Este ciclo já está fechado.');
 
-        const expenses = await tx.expense.findMany({ where: { cycleId, userId }, select: expenseSplitSelect });
+        const expenses = await tx.expense.findMany({ where: { cycleId, workspaceId }, select: expenseSplitSelect });
         if (expenses.length === 0) {
           throw new ApiError(httpStatus.NOT_ACCEPTABLE, 'Não há gastos neste ciclo para fechar.');
         }
 
-        const balances = await computeLiveBalances(tx, userId, expenses);
+        const balances = await computeLiveBalances(tx, workspaceId, expenses);
         const transfers = suggestTransfers(balances);
 
         await tx.cycleParticipant.createMany({
@@ -570,7 +589,7 @@ const closeCycle = async (userId, cycleId) => {
     );
 
     // fora da transação: upload ao S3 não pode estourar o timeout nem desfazer o fechamento
-    await generateStatementAfterClose(userId, cycleId);
+    await generateStatementAfterClose(userId, workspaceId, cycleId);
 
     return await getCycleSummary(userId, cycleId);
   } catch (error) {
@@ -584,7 +603,8 @@ const closeCycle = async (userId, cycleId) => {
 
 const getCashbox = async (userId) => {
   try {
-    return await getOrCreateCashbox(userId);
+    const workspaceId = await getActiveWorkspaceId(userId);
+    return await getOrCreateCashbox(userId, workspaceId);
   } catch (error) {
     if (error instanceof ApiError) throw error;
     logger.error(error);
@@ -596,9 +616,10 @@ const getCashbox = async (userId) => {
 
 const getExpenses = async (userId, { cycleId, paidById, categoryId }) => {
   try {
+    const workspaceId = await getActiveWorkspaceId(userId);
     const expenses = await prisma.expense.findMany({
       where: {
-        userId,
+        workspaceId,
         cycleId,
         ...(paidById && { paidById }),
         ...(categoryId && { categoryId }),
@@ -617,13 +638,14 @@ const getExpenses = async (userId, { cycleId, paidById, categoryId }) => {
 
 const createExpense = async (userId, body) => {
   try {
+    const workspaceId = await getActiveWorkspaceId(userId);
     const date = parseDateOnly(body.date);
-    const cycle = await getOrCreateCycleByDate(userId, date);
+    const cycle = await getOrCreateCycleByDate(userId, workspaceId, date);
     assertCycleOpen(cycle);
 
-    await assertProfessional(userId, body.paidById);
-    await assertCategory(userId, body.categoryId);
-    const excludedIds = await assertExclusions(userId, body.excludedIds);
+    await assertProfessional(workspaceId, body.paidById);
+    await assertCategory(workspaceId, body.categoryId);
+    const excludedIds = await assertExclusions(workspaceId, body.excludedIds);
 
     const expense = await prisma.expense.create({
       data: {
@@ -631,6 +653,7 @@ const createExpense = async (userId, body) => {
         amountCents: body.amountCents,
         date,
         userId,
+        workspaceId,
         cycleId: cycle.id,
         paidById: body.paidById,
         categoryId: body.categoryId,
@@ -649,22 +672,23 @@ const createExpense = async (userId, body) => {
 
 const updateExpense = async (userId, expenseId, body) => {
   try {
-    const existing = await prisma.expense.findFirst({ where: { id: expenseId, userId }, include: { cycle: true } });
+    const workspaceId = await getActiveWorkspaceId(userId);
+    const existing = await prisma.expense.findFirst({ where: { id: expenseId, workspaceId }, include: { cycle: true } });
     if (!existing) throw new ApiError(httpStatus.NOT_FOUND, 'Lançamento não encontrado.');
     if (existing.cycle.status === 'CLOSED') {
       throw new ApiError(httpStatus.CONFLICT, 'Este lançamento pertence a um ciclo fechado e não pode ser alterado.');
     }
 
     const date = parseDateOnly(body.date);
-    const cycle = await getOrCreateCycleByDate(userId, date);
+    const cycle = await getOrCreateCycleByDate(userId, workspaceId, date);
     assertCycleOpen(cycle);
 
     // só revalida quem pagou/categoria se mudaram (lançamentos antigos podem ter inativos)
-    if (body.paidById !== existing.paidById) await assertProfessional(userId, body.paidById);
-    if (body.categoryId !== existing.categoryId) await assertCategory(userId, body.categoryId);
+    if (body.paidById !== existing.paidById) await assertProfessional(workspaceId, body.paidById);
+    if (body.categoryId !== existing.categoryId) await assertCategory(workspaceId, body.categoryId);
 
     // undefined = não mexe nas exclusões
-    const excludedIds = body.excludedIds === undefined ? undefined : await assertExclusions(userId, body.excludedIds);
+    const excludedIds = body.excludedIds === undefined ? undefined : await assertExclusions(workspaceId, body.excludedIds);
 
     const update = prisma.expense.update({
       where: { id: expenseId },
@@ -694,7 +718,8 @@ const updateExpense = async (userId, expenseId, body) => {
 
 const deleteExpense = async (userId, expenseId) => {
   try {
-    const existing = await prisma.expense.findFirst({ where: { id: expenseId, userId }, include: { cycle: true } });
+    const workspaceId = await getActiveWorkspaceId(userId);
+    const existing = await prisma.expense.findFirst({ where: { id: expenseId, workspaceId }, include: { cycle: true } });
     if (!existing) throw new ApiError(httpStatus.NOT_FOUND, 'Lançamento não encontrado.');
     assertCycleOpen(existing.cycle);
 
@@ -711,8 +736,9 @@ const deleteExpense = async (userId, expenseId) => {
 
 const getCategories = async (userId) => {
   try {
+    const workspaceId = await getActiveWorkspaceId(userId);
     return await prisma.category.findMany({
-      where: { userId },
+      where: { workspaceId },
       orderBy: [{ active: 'desc' }, { name: 'asc' }],
       select: categorySelect,
     });
@@ -725,8 +751,9 @@ const getCategories = async (userId) => {
 
 const createCategory = async (userId, { name, type }) => {
   try {
-    await assertCategoryNameAvailable(userId, name);
-    return await prisma.category.create({ data: { userId, name, type }, select: categorySelect });
+    const workspaceId = await getActiveWorkspaceId(userId);
+    await assertCategoryNameAvailable(workspaceId, name);
+    return await prisma.category.create({ data: { userId, workspaceId, name, type }, select: categorySelect });
   } catch (error) {
     if (error instanceof ApiError) throw error;
     logger.error(error);
@@ -736,10 +763,11 @@ const createCategory = async (userId, { name, type }) => {
 
 const updateCategory = async (userId, categoryId, body) => {
   try {
-    const existing = await prisma.category.findFirst({ where: { id: categoryId, userId }, select: { id: true } });
+    const workspaceId = await getActiveWorkspaceId(userId);
+    const existing = await prisma.category.findFirst({ where: { id: categoryId, workspaceId }, select: { id: true } });
     if (!existing) throw new ApiError(httpStatus.NOT_FOUND, 'Categoria não encontrada.');
 
-    if (body.name) await assertCategoryNameAvailable(userId, body.name, categoryId);
+    if (body.name) await assertCategoryNameAvailable(workspaceId, body.name, categoryId);
 
     return await prisma.category.update({
       where: { id: categoryId },
@@ -761,8 +789,9 @@ const updateCategory = async (userId, categoryId, body) => {
 
 const getRecurring = async (userId) => {
   try {
+    const workspaceId = await getActiveWorkspaceId(userId);
     const recurring = await prisma.recurringExpense.findMany({
-      where: { userId },
+      where: { workspaceId },
       orderBy: [{ active: 'desc' }, { description: 'asc' }],
       include: recurringInclude,
     });
@@ -777,13 +806,15 @@ const getRecurring = async (userId) => {
 
 const createRecurring = async (userId, body) => {
   try {
-    await assertCategory(userId, body.categoryId);
-    const defaultPaidById = await resolveDefaultPayer(userId, body.defaultPaidById);
-    const excludedIds = await assertExclusions(userId, body.excludedIds);
+    const workspaceId = await getActiveWorkspaceId(userId);
+    await assertCategory(workspaceId, body.categoryId);
+    const defaultPaidById = await resolveDefaultPayer(workspaceId, body.defaultPaidById);
+    const excludedIds = await assertExclusions(workspaceId, body.excludedIds);
 
     const recurring = await prisma.recurringExpense.create({
       data: {
         userId,
+        workspaceId,
         description: body.description,
         amountCents: body.amountCents,
         dayOfMonth: body.dayOfMonth,
@@ -794,7 +825,7 @@ const createRecurring = async (userId, body) => {
       include: recurringInclude,
     });
 
-    await syncCurrentCycle(userId); // já aparece no ciclo atual (com as exclusões copiadas)
+    await syncCurrentCycle(userId, workspaceId); // já aparece no ciclo atual (com as exclusões copiadas)
     return withExcluded(recurring);
   } catch (error) {
     if (error instanceof ApiError) throw error;
@@ -805,20 +836,21 @@ const createRecurring = async (userId, body) => {
 
 const updateRecurring = async (userId, recurringId, body) => {
   try {
-    const existing = await prisma.recurringExpense.findFirst({ where: { id: recurringId, userId } });
+    const workspaceId = await getActiveWorkspaceId(userId);
+    const existing = await prisma.recurringExpense.findFirst({ where: { id: recurringId, workspaceId } });
     if (!existing) throw new ApiError(httpStatus.NOT_FOUND, 'Custo fixo não encontrado.');
 
     let defaultPaidById; // undefined = não alterar
     if (body.defaultPaidById !== undefined) {
       const requested = normalizePayerId(body.defaultPaidById) || null;
       defaultPaidById =
-        requested && requested === existing.defaultPaidById ? requested : await resolveDefaultPayer(userId, requested);
+        requested && requested === existing.defaultPaidById ? requested : await resolveDefaultPayer(workspaceId, requested);
     }
 
-    if (body.categoryId && body.categoryId !== existing.categoryId) await assertCategory(userId, body.categoryId);
+    if (body.categoryId && body.categoryId !== existing.categoryId) await assertCategory(workspaceId, body.categoryId);
 
     // undefined = não mexe nas exclusões (ex.: ativar/desativar manda só { active })
-    const excludedIds = body.excludedIds === undefined ? undefined : await assertExclusions(userId, body.excludedIds);
+    const excludedIds = body.excludedIds === undefined ? undefined : await assertExclusions(workspaceId, body.excludedIds);
 
     const update = prisma.recurringExpense.update({
       where: { id: recurringId },
@@ -843,7 +875,7 @@ const updateRecurring = async (userId, recurringId, body) => {
     }
 
     // lançamentos já gerados não mudam; só entra no ciclo atual se ainda não existir
-    await syncCurrentCycle(userId);
+    await syncCurrentCycle(userId, workspaceId);
     return withExcluded(recurring);
   } catch (error) {
     if (error instanceof ApiError) throw error;
@@ -856,8 +888,9 @@ const updateRecurring = async (userId, recurringId, body) => {
 
 const markSettlementPaid = async (userId, settlementId, paid) => {
   try {
+    const workspaceId = await getActiveWorkspaceId(userId);
     const settlement = await prisma.settlement.findFirst({
-      where: { id: settlementId, cycle: { userId } },
+      where: { id: settlementId, cycle: { workspaceId } },
       select: { id: true },
     });
     if (!settlement) throw new ApiError(httpStatus.NOT_FOUND, 'Acerto não encontrado.');

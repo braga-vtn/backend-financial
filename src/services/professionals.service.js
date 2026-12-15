@@ -1,15 +1,17 @@
 const httpStatus = require('http-status');
 const { PrismaClient } = require('@prisma/client');
 const ApiError = require('../utils/ApiError');
+const { getActiveWorkspaceId } = require('./workspace.service');
 
 const prisma = new PrismaClient();
 
 /**
- * Busca o profissional garantindo que pertence ao usuário.
- * Lança 404 se não existir ou for de outro usuário.
+ * Busca o profissional garantindo que pertence ao workspace ativo do usuário.
+ * Lança 404 se não existir, for de outro workspace/usuário ou for o Caixa
+ * (o Caixa é invisível: não pode ser editado, inativado nem excluído por aqui).
  */
-const findOwnedProfessional = async (id, userId) => {
-  const professional = await prisma.professional.findFirst({ where: { id, userId } });
+const findOwnedProfessional = async (id, workspaceId) => {
+  const professional = await prisma.professional.findFirst({ where: { id, workspaceId, isCashbox: false } });
   if (!professional) {
     throw new ApiError(httpStatus.NOT_FOUND, 'Professional not found');
   }
@@ -18,9 +20,11 @@ const findOwnedProfessional = async (id, userId) => {
 
 const getProfessionals = async ({ status = 'all', q = '' }, userId) => {
   try {
+    const workspaceId = await getActiveWorkspaceId(userId);
+
     const where = {
       isCashbox: false,
-      userId,
+      workspaceId,
     };
 
     if (status === 'active') where.active = true;
@@ -46,8 +50,10 @@ const getProfessionals = async ({ status = 'all', q = '' }, userId) => {
 
 const createProfessional = async ({ name, role, phone, pixKey }, userId) => {
   try {
+    const workspaceId = await getActiveWorkspaceId(userId);
+
     return await prisma.professional.create({
-      data: { name, role, phone, pixKey, userId },
+      data: { name, role, phone, pixKey, userId, workspaceId },
     });
   } catch (error) {
     if (error instanceof ApiError) throw error;
@@ -57,7 +63,8 @@ const createProfessional = async ({ name, role, phone, pixKey }, userId) => {
 
 const updateProfessional = async (id, { name, role, phone, pixKey }, userId) => {
   try {
-    await findOwnedProfessional(id, userId);
+    const workspaceId = await getActiveWorkspaceId(userId);
+    await findOwnedProfessional(id, workspaceId);
 
     return await prisma.professional.update({
       where: { id },
@@ -71,7 +78,8 @@ const updateProfessional = async (id, { name, role, phone, pixKey }, userId) => 
 
 const toggleProfessionalStatus = async (id, active, userId) => {
   try {
-    await findOwnedProfessional(id, userId);
+    const workspaceId = await getActiveWorkspaceId(userId);
+    await findOwnedProfessional(id, workspaceId);
 
     return await prisma.professional.update({
       where: { id },
@@ -88,7 +96,8 @@ const toggleProfessionalStatus = async (id, active, userId) => {
 
 const deleteProfessional = async (id, userId) => {
   try {
-    await findOwnedProfessional(id, userId);
+    const workspaceId = await getActiveWorkspaceId(userId);
+    await findOwnedProfessional(id, workspaceId);
 
     await prisma.professional.delete({ where: { id } });
   } catch (error) {
