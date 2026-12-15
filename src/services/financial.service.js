@@ -4,7 +4,7 @@ const { S3Client, PutObjectCommand, GetObjectCommand } = require('@aws-sdk/clien
 const { getSignedUrl } = require('@aws-sdk/s3-request-presigner');
 const ApiError = require('../utils/ApiError');
 const logger = require('../config/logger');
-const { buildStatementData, renderStatementPdf, StatementIntegrityError } = require('../utils/cycleStatement');
+const { buildStatementData, renderStatementPdf, StatementIntegrityError, loadLogo } = require('../utils/cycleStatement');
 const {
   getCycleRange,
   getRecurringDate,
@@ -30,7 +30,6 @@ const s3Client = new S3Client({
 });
 
 const CASHBOX_NAME = 'Caixa';
-const STATEMENT_ISSUER = process.env.STATEMENT_ISSUER || ''; // nome da clínica no topo do PDF
 const STATEMENT_LINK_TTL = 60 * 60; // o link do PDF no histórico vale 1 hora (a tela renova a cada consulta)
 
 // ───────────── includes/selects reutilizados ─────────────
@@ -360,7 +359,8 @@ const buildAndStoreStatement = async (userId, workspaceId, cycleId) => {
     splitExpense: (expense) => sharesByExpense.get(expense.id) || {},
   });
 
-  const { buffer } = await renderStatementPdf(data, { issuer: STATEMENT_ISSUER });
+  const logo = await loadLogo(); // ou loadLogo('./assets/logo.png')
+  const { buffer } = await renderStatementPdf(data, { issuer: 'Clínica X', logo });
 
   const key = statementKeyOf(userId, cycleId);
   await s3Client.send(
@@ -537,6 +537,7 @@ const closeCycle = async (userId, cycleId) => {
   try {
     const workspaceId = await getActiveWorkspaceId(userId);
     const cycle = await prisma.cycle.findFirst({ where: { id: cycleId, workspaceId } });
+
     if (!cycle) throw new ApiError(httpStatus.NOT_FOUND, 'Ciclo não encontrado.');
     if (cycle.status === 'CLOSED') throw new ApiError(httpStatus.CONFLICT, 'Este ciclo já está fechado.');
 

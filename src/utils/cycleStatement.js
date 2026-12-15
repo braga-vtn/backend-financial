@@ -1,6 +1,7 @@
 /* eslint-disable import/no-unresolved */
-const { PDFDocument } = require('pdfkit');
+const fs = require('fs');
 const crypto = require('crypto');
+const PDFDocument = require('pdfkit'); // pdfkit exporta a classe como default
 
 class StatementIntegrityError extends Error {
   constructor(message, details) {
@@ -9,6 +10,34 @@ class StatementIntegrityError extends Error {
     this.details = details;
   }
 }
+
+/* ------------------------------ logo ------------------------------ */
+
+const DEFAULT_LOGO_URL = 'https://cdn.zafy.ai/cdn/assets/a352353f-c6c2-430d-90b1-5cbbfa335b59';
+
+let logoCache = null;
+
+/**
+ * Carrega a logo como Buffer. Aceita:
+ *  - caminho de arquivo local (recomendado: sem depender de rede)
+ *  - URL http(s) (Node 18+, usa fetch)
+ * O PDFKit só aceita PNG e JPEG.
+ */
+const loadLogo = async (source = DEFAULT_LOGO_URL) => {
+  if (Buffer.isBuffer(source)) return source;
+  if (logoCache && source === DEFAULT_LOGO_URL) return logoCache;
+
+  let buf;
+  if (/^https?:\/\//i.test(source)) {
+    const res = await fetch(source);
+    if (!res.ok) throw new Error(`Falha ao baixar a logo: HTTP ${res.status}`);
+    buf = Buffer.from(await res.arrayBuffer());
+  } else {
+    buf = fs.readFileSync(source);
+  }
+  if (source === DEFAULT_LOGO_URL) logoCache = buf;
+  return buf;
+};
 
 /* ------------------------------ formatação ------------------------------ */
 
@@ -218,7 +247,16 @@ const CW = PAGE_W - M * 2;
 const BOTTOM = PAGE_H - 64;
 const TOP = 70;
 
-const renderStatementPdf = (data, { title = 'Fechamento do mês', issuer = '', issuedAt = new Date() } = {}) =>
+// logo: caixa máxima (largura x altura, em pt) e posição Y
+const LOGO_FIRST = { w: 110, h: 34, y: M }; // primeira página (cabeçalho grande)
+const LOGO_NEXT = { w: 72, h: 18, y: 10 }; // demais páginas (cabeçalho de continuação)
+
+/**
+ * @param {object} data   retorno de buildStatementData
+ * @param {object} opts
+ * @param {Buffer|null} opts.logo  PNG ou JPEG já carregado (use loadLogo). Opcional.
+ */
+const renderStatementPdf = (data, { title = 'Fechamento do mês', issuer = '', issuedAt = new Date(), logo = null } = {}) =>
   new Promise((resolve, reject) => {
     const periodLabel = `${fmtDate(data.cycle.startDate)} a ${fmtDate(data.cycle.endDate)}`;
     const doc = new PDFDocument({
@@ -246,10 +284,11 @@ const renderStatementPdf = (data, { title = 'Fechamento do mês', issuer = '', i
         .strokeColor(color)
         .stroke();
 
+    // textos do cabeçalho de continuação ficam em y=32 para abrir espaço para a logo (y=10..28)
     const continuationHeader = () => {
       doc.font('Helvetica').fontSize(8).fillColor(C.soft);
-      doc.text(issuer ? `${issuer}  /  ${title}` : title, M, 30, { width: CW * 0.65, lineBreak: false });
-      doc.text(`Ciclo ${periodLabel}`, M + CW * 0.65, 30, { width: CW * 0.35, align: 'right', lineBreak: false });
+      doc.text(issuer ? `${issuer}  /  ${title}` : title, M, 32, { width: CW * 0.65, lineBreak: false });
+      doc.text(`Ciclo ${periodLabel}`, M + CW * 0.65, 32, { width: CW * 0.35, align: 'right', lineBreak: false });
       hline(46, 0.5, C.rule);
       y = TOP;
     };
@@ -351,7 +390,7 @@ const renderStatementPdf = (data, { title = 'Fechamento do mês', issuer = '', i
       .font('Helvetica-Bold')
       .fontSize(21)
       .fillColor(C.ink)
-      .text(title, M, M + 18, { width: CW });
+      .text(title, M, M + 18, { width: CW - LOGO_FIRST.w - 16 }); // reserva espaço para a logo à direita
     hline(M + 54, 1.2, C.ink);
     y = M + 68;
 
@@ -603,12 +642,23 @@ const renderStatementPdf = (data, { title = 'Fechamento do mês', issuer = '', i
       .fillColor(C.ink)
       .text(`Código de verificação: ${data.verificationCode}`, M, y + 62, { lineBreak: false });
 
-    /* ---------- rodapé ---------- */
+    /* ---------- logo + rodapé (todas as páginas) ---------- */
     const range = doc.bufferedPageRange();
     pageCount = range.count;
     Array.from({ length: range.count }, (_, i) => i).map((i) => {
       doc.switchToPage(range.start + i);
       doc.page.margins.bottom = 0; // evita quebra automática ao escrever no rodapé
+
+      // logo pequena no canto superior direito, alinhada à margem direita
+      if (logo) {
+        const box = i === 0 ? LOGO_FIRST : LOGO_NEXT;
+        try {
+          doc.image(logo, M + CW - box.w, box.y, { fit: [box.w, box.h], align: 'right', valign: 'top' });
+        } catch (err) {
+          // logo inválida (ex.: formato não suportado) não deve impedir a emissão do extrato
+        }
+      }
+
       hline(PAGE_H - 46, 0.5, C.rule);
       doc.font('Helvetica').fontSize(7.5).fillColor(C.soft);
       doc.text(`Código ${data.verificationCode}`, M, PAGE_H - 38, { width: CW / 2, lineBreak: false });
@@ -622,4 +672,4 @@ const renderStatementPdf = (data, { title = 'Fechamento do mês', issuer = '', i
     doc.end();
   });
 
-module.exports = { buildStatementData, renderStatementPdf, StatementIntegrityError, brl };
+module.exports = { buildStatementData, renderStatementPdf, StatementIntegrityError, brl, loadLogo };
